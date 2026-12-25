@@ -32,7 +32,8 @@ class GlLiveRenderer(
     private val context: Context,
     private val gyroStabilizer: GyroStabilizer,
     private val onDelegateChanged: (String) -> Unit,
-    private val onRenderFps: (Double) -> Unit
+    private val onRenderFps: (Double) -> Unit,
+    private val onError: (String) -> Unit = {}
 ) : Preview.SurfaceProvider {
 
     private var glThread: HandlerThread? = null
@@ -134,6 +135,7 @@ class GlLiveRenderer(
             } catch (t: Throwable) {
                 Log.e(TAG, "GL pipeline init failed", t)
                 onDelegateChanged("ERR")
+                onError("Live GL init failed: ${t.message}")
             }
         }
     }

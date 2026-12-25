@@ -23,6 +23,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.Quality
 import androidx.camera.video.Recorder
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class LensSide(val label: String, val facing: Int) {
     BACK("Back", CameraSelector.LENS_FACING_BACK),
@@ -125,7 +126,7 @@ data class CameraDeviceReport(
         appendLine("  • Focal mm   : ${timing.focalLengthMm.joinToString { "%.2f".format(it) }}")
         appendLine("Vendor Ext (Preview/Photo ONLY, NOT Video):")
         val availExt = extensions.filter { it.availableOnPreviewAndPhoto }.map { it.name }
-        appendLine("  • ${if (availExt.isEmpty()) "None" else availExt.joinToString()}")
+        appendLine("  • ${if (availExt.isEmpty()) "Pending / None" else availExt.joinToString()}")
     }
 
     private fun yesNo(v: Boolean): String = if (v) "YES" else "NO"
@@ -150,13 +151,14 @@ data class DeviceCapabilitiesReport(
 
 class CameraCapabilityInspector(private val context: Context) {
 
+    /**
+     * Fast, non-blocking Camera2/CameraX inspection. Intentionally skips vendor
+     * ExtensionsManager so buggy OEM extension HALs can never block camera startup.
+     */
     @OptIn(ExperimentalCamera2Interop::class)
-    suspend fun inspect(cameraProvider: ProcessCameraProvider): DeviceCapabilitiesReport {
+    fun inspectFast(cameraProvider: ProcessCameraProvider): DeviceCapabilitiesReport {
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val extensionsManager = runCatching {
-            ExtensionsManager.getInstanceAsync(context, cameraProvider).await()
-        }.getOrNull()
 
         val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         val gyroUncal = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
@@ -170,9 +172,8 @@ class CameraCapabilityInspector(private val context: Context) {
             if (!hasCamera) continue
 
             val cameraInfo = findPrimaryCameraInfo(cameraProvider, side.facing) ?: continue
-            val c2Info = Camera2CameraInfo.from(cameraInfo)
-            val cameraId = c2Info.cameraId
-            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            val cameraId = runCatching { Camera2CameraInfo.from(cameraInfo).cameraId }.getOrNull() ?: continue
+            val chars = runCatching { cameraManager.getCameraCharacteristics(cameraId) }.getOrNull() ?: continue
 
             val hwLevelInt = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
             val hwLevel = when (hwLevelInt) {
@@ -199,28 +200,36 @@ class CameraCapabilityInspector(private val context: Context) {
             val hasPreviewStab = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 eisModes.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
 
-            val videoCaps = Recorder.getVideoCapabilities(cameraInfo)
-            val cameraXStab = videoCaps.isStabilizationSupported
+            val videoCaps = runCatching { Recorder.getVideoCapabilities(cameraInfo) }.getOrNull()
+            val cameraXStab = runCatching { videoCaps?.isStabilizationSupported ?: false }.getOrDefault(false)
 
             val hasDepth = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT)
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val depthSizes = if (hasDepth && map != null) {
-                map.getOutputSizes(ImageFormat.DEPTH16)?.toList().orEmpty()
+                runCatching { map.getOutputSizes(ImageFormat.DEPTH16)?.toList().orEmpty() }.getOrDefault(emptyList())
             } else emptyList()
 
             val aeFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 ?.toList().orEmpty()
                 .sortedWith(compareBy({ it.upper }, { it.lower }))
 
-            val rawVideoSizes = map?.getOutputSizes(MediaRecorder::class.java)
-                ?.toList().orEmpty()
+            val rawVideoSizes = runCatching {
+                map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+            }.getOrDefault(emptyList())
                 .sortedByDescending { it.width.toLong() * it.height.toLong() }
 
-            val supportedQualities = videoCaps.getSupportedQualities(DynamicRange.SDR)
+            val supportedQualities = runCatching {
+                videoCaps?.getSupportedQualities(DynamicRange.SDR).orEmpty()
+            }.getOrDefault(emptyList())
             val targetFpsCandidates = listOf(24, 30, 60)
 
             val videoProfiles = VideoResolution.entries.mapNotNull { res ->
-                if (!supportedQualities.contains(res.quality)) return@mapNotNull null
+                if (supportedQualities.isNotEmpty() && !supportedQualities.contains(res.quality)) {
+                    return@mapNotNull null
+                }
+                if (supportedQualities.isEmpty() && res != VideoResolution.FHD_1080P && res != VideoResolution.HD_720P) {
+                    return@mapNotNull null
+                }
 
                 val exactSize = rawVideoSizes.firstOrNull {
                     (it.width == res.nominalSize.width && it.height == res.nominalSize.height) ||
@@ -244,17 +253,13 @@ class CameraCapabilityInspector(private val context: Context) {
                         .filter { it.upper == fps && it.lower <= fps }
                         .maxByOrNull { it.lower }
                     val chosen = exact ?: covering
-                    if (chosen != null) {
-                        fixedRanges[fps] = chosen
-                    }
+                    if (chosen != null) fixedRanges[fps] = chosen
                 }
 
-                // If HAL exposes only non-exact ranges (rare), guarantee 30fps if hardware max allows
-                if (fixedRanges.isEmpty() && maxReportedFps >= 29.5) {
-                    val fallback30 = aeFpsRanges.firstOrNull { it.upper >= 30 }
-                    if (fallback30 != null) fixedRanges[30] = fallback30
+                if (fixedRanges.isEmpty()) {
+                    val fallback = aeFpsRanges.firstOrNull { it.upper >= 30 } ?: aeFpsRanges.firstOrNull()
+                    if (fallback != null) fixedRanges[30] = fallback
                 }
-
                 if (fixedRanges.isEmpty()) return@mapNotNull null
 
                 VideoProfile(
@@ -264,32 +269,31 @@ class CameraCapabilityInspector(private val context: Context) {
                     supportedFps = fixedRanges.keys.toList(),
                     fixedFpsRanges = fixedRanges
                 )
+            }.ifEmpty {
+                listOf(
+                    VideoProfile(
+                        resolution = VideoResolution.FHD_1080P,
+                        exactSize = Size(1920, 1080),
+                        maxReportedFps = 30.0,
+                        supportedFps = listOf(30),
+                        fixedFpsRanges = mapOf(30 to Range(30, 30))
+                    )
+                )
             }
 
-            val dynamicRanges = videoCaps.supportedDynamicRanges.map { dr ->
-                when (dr) {
-                    DynamicRange.SDR -> "SDR"
-                    DynamicRange.HLG_10_BIT -> "HLG10"
-                    DynamicRange.HDR10_10_BIT -> "HDR10"
-                    DynamicRange.HDR10_PLUS_10_BIT -> "HDR10+"
-                    DynamicRange.DOLBY_VISION_8_BIT -> "DV8"
-                    DynamicRange.DOLBY_VISION_10_BIT -> "DV10"
-                    else -> "DR(${dr.encoding}/${dr.bitDepth}b)"
-                }
-            }
-
-            val extensions = listOf(
-                "AUTO" to ExtensionMode.AUTO,
-                "HDR" to ExtensionMode.HDR,
-                "NIGHT" to ExtensionMode.NIGHT,
-                "BOKEH" to ExtensionMode.BOKEH,
-                "FACE_RETOUCH" to ExtensionMode.FACE_RETOUCH
-            ).map { (name, mode) ->
-                val avail = runCatching {
-                    extensionsManager?.isExtensionAvailable(selector, mode) == true
-                }.getOrDefault(false)
-                ExtensionSupport(name = name, availableOnPreviewAndPhoto = avail, appliesToVideo = false)
-            }
+            val dynamicRanges = runCatching {
+                videoCaps?.supportedDynamicRanges?.map { dr ->
+                    when (dr) {
+                        DynamicRange.SDR -> "SDR"
+                        DynamicRange.HLG_10_BIT -> "HLG10"
+                        DynamicRange.HDR10_10_BIT -> "HDR10"
+                        DynamicRange.HDR10_PLUS_10_BIT -> "HDR10+"
+                        DynamicRange.DOLBY_VISION_8_BIT -> "DV8"
+                        DynamicRange.DOLBY_VISION_10_BIT -> "DV10"
+                        else -> "DR(${dr.encoding}/${dr.bitDepth}b)"
+                    }
+                }.orEmpty().ifEmpty { listOf("SDR") }
+            }.getOrDefault(listOf("SDR"))
 
             val tsSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
             val isRealtime = tsSource == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
@@ -308,7 +312,6 @@ class CameraCapabilityInspector(private val context: Context) {
             }
             val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: FloatArray(0)
             val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-
             val zoomState = cameraInfo.zoomState.value
 
             reports[side] = CameraDeviceReport(
@@ -334,7 +337,7 @@ class CameraCapabilityInspector(private val context: Context) {
                 allAeFpsRanges = aeFpsRanges,
                 rawVideoSizes = rawVideoSizes,
                 videoProfiles = videoProfiles,
-                extensions = extensions,
+                extensions = emptyList(),
                 timing = SensorTimingReport(
                     timestampSource = tsName,
                     isRealtimeClock = isRealtime,
@@ -356,12 +359,40 @@ class CameraCapabilityInspector(private val context: Context) {
         )
     }
 
+    /**
+     * Queries vendor Extensions asynchronously with a strict timeout so hanging OEM HALs
+     * never stall the camera preview.
+     */
+    suspend fun inspectExtensions(
+        cameraProvider: ProcessCameraProvider,
+        baseReport: DeviceCapabilitiesReport
+    ): DeviceCapabilitiesReport {
+        val extensionsManager = withTimeoutOrNull(2500L) {
+            runCatching { ExtensionsManager.getInstanceAsync(context, cameraProvider).await() }.getOrNull()
+        } ?: return baseReport
+
+        val updated = linkedMapOf<LensSide, CameraDeviceReport>()
+        for ((side, cam) in baseReport.cameras) {
+            val selector = CameraSelector.Builder().requireLensFacing(side.facing).build()
+            val exts = listOf(
+                "AUTO" to ExtensionMode.AUTO,
+                "HDR" to ExtensionMode.HDR,
+                "NIGHT" to ExtensionMode.NIGHT,
+                "BOKEH" to ExtensionMode.BOKEH,
+                "FACE_RETOUCH" to ExtensionMode.FACE_RETOUCH
+            ).map { (name, mode) ->
+                val avail = runCatching {
+                    extensionsManager.isExtensionAvailable(selector, mode)
+                }.getOrDefault(false)
+                ExtensionSupport(name = name, availableOnPreviewAndPhoto = avail, appliesToVideo = false)
+            }
+            updated[side] = cam.copy(extensions = exts)
+        }
+        return baseReport.copy(cameras = updated)
+    }
+
     private fun findPrimaryCameraInfo(
         cameraProvider: ProcessCameraProvider,
         lensFacing: Int
-    ): CameraInfo? {
-        return cameraProvider.availableCameraInfos.firstOrNull { info ->
-            info.lensFacing == lensFacing
-        }
-    }
+    ): CameraInfo? = cameraProvider.availableCameraInfos.firstOrNull { it.lensFacing == lensFacing }
 }

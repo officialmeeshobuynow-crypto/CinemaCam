@@ -223,7 +223,7 @@ private fun CameraScreen(controller: CameraController, hasAudioPermission: Boole
 
     val previewView = remember {
         PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
@@ -267,21 +267,18 @@ private fun CameraScreen(controller: CameraController, hasAudioPermission: Boole
             .background(Color.Black)
             .onSizeChanged { viewportSize = it }
     ) {
-        // Native CameraX PreviewView (Clean 4K/1080p/60fps modes)
-        AndroidView(
-            factory = { previewView },
-            modifier = Modifier
-                .fillMaxSize()
-                .alpha(if (state.useGlPipeline) 0f else 1f)
-        )
-
-        // OpenGL ES 3.0 SurfaceView (Live Gyro EIS & Live Bokeh Blur modes)
-        AndroidView(
-            factory = { glSurfaceView },
-            modifier = Modifier
-                .fillMaxSize()
-                .alpha(if (state.useGlPipeline) 1f else 0f)
-        )
+        // Compose ONLY the active preview surface (never stack two SurfaceViews with alpha=0!)
+        if (state.useGlPipeline) {
+            AndroidView(
+                factory = { glSurfaceView },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            AndroidView(
+                factory = { previewView },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         // Unified gesture layer: tap-to-focus (+ tap subject when blur ON) & pinch-to-zoom
         Box(
@@ -424,15 +421,15 @@ private fun CameraScreen(controller: CameraController, hasAudioPermission: Boole
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (state.liveBlurEnabled) Color(0xFF0284C7) else Color(0x88000000))
                             .border(1.dp, if (state.liveBlurEnabled) Color(0xFF38BDF8) else Color(0x44FFFFFF), RoundedCornerShape(14.dp))
-                            .clickable(enabled = state.recordingPhase == RecordingPhase.IDLE) { controller.toggleLiveBlur() }
+                            .clickable(enabled = state.isReady && state.recordingPhase == RecordingPhase.IDLE) { controller.toggleLiveBlur() }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Filled.BlurOn, contentDescription = "Live Blur", tint = Color.White, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Filled.BlurOn, contentDescription = "Live Blur", tint = if (state.isReady) Color.White else Color.Gray, modifier = Modifier.size(14.dp))
                         Text(
                             if (state.liveBlurEnabled) "BLUR ${state.mlDelegateLabel}" else "BLUR",
-                            color = Color.White,
+                            color = if (state.isReady) Color.White else Color.Gray,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -484,7 +481,7 @@ private fun CameraScreen(controller: CameraController, hasAudioPermission: Boole
                             ModeChip(
                                 label = mode.label,
                                 selected = state.stabilizationMode == mode,
-                                enabled = state.recordingPhase == RecordingPhase.IDLE,
+                                enabled = state.isReady && state.recordingPhase == RecordingPhase.IDLE,
                                 onClick = { controller.selectStabilizationMode(mode) }
                             )
                         }
@@ -839,6 +836,9 @@ private fun CapabilitiesOverlay(reportText: String, onCopy: () -> Unit, onClose:
 }
 
 private fun buildTelemetryLine(state: CameraUiState): String {
+    if (!state.isReady) {
+        return "${state.statusMessage ?: "Opening camera..."} | Free ${state.freeStorageMb}MB"
+    }
     val fps = "%.1f".format(state.measuredFps)
     val rs = "%.1f".format(state.lastRollingShutterSkewMs)
     val mode = if (state.useGlPipeline) "GL" else "NAT"

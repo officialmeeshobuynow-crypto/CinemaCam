@@ -141,6 +141,7 @@ class GlFrameProcessor(private val workWidth: Int, private val workHeight: Int) 
         GLES20.glUniform1i(GLES20.glGetUniformLocation(blitProgram, "uTex"), 0)
         // Flip Y so Bitmap origin (top-left) matches upright image orientation
         GLES20.glUniform1i(GLES20.glGetUniformLocation(blitProgram, "uFlipY"), 1)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(blitProgram, "uScale"), 1f, 1f)
         drawQuad(blitProgram)
 
         smallRgbaBuffer.rewind()
@@ -251,6 +252,13 @@ class GlFrameProcessor(private val workWidth: Int, private val workHeight: Int) 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, finalTex)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(blitProgram, "uTex"), 0)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(blitProgram, "uFlipY"), if (flipY) 1 else 0)
+
+        val srcAspect = workWidth.toFloat() / workHeight.toFloat()
+        val dstAspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val scaleX = if (dstAspect < srcAspect) dstAspect / srcAspect else 1f
+        val scaleY = if (dstAspect > srcAspect) srcAspect / dstAspect else 1f
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(blitProgram, "uScale"), scaleX, scaleY)
+
         drawQuad(blitProgram)
     }
 

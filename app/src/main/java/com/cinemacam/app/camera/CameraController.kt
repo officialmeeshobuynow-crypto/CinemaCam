@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -130,7 +131,7 @@ class CameraController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainExecutor = ContextCompat.getMainExecutor(context)
 
-    private val _uiState = MutableStateFlow(CameraUiState())
+    private val _uiState = MutableStateFlow(CameraUiState(statusMessage = "Opening camera..."))
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
     val thermalMonitor = ThermalMonitor(context)
@@ -145,6 +146,9 @@ class CameraController(
             if (_uiState.value.useGlPipeline) {
                 _uiState.update { it.copy(measuredFps = fps) }
             }
+        },
+        onError = { msg ->
+            _uiState.update { it.copy(errorMessage = msg) }
         }
     )
 
@@ -182,11 +186,17 @@ class CameraController(
         refreshFreeStorage()
         refreshSavedClips()
 
+        _uiState.update { it.copy(statusMessage = "Initializing camera...", errorMessage = null) }
+
         try {
-            val provider = cameraProvider ?: ProcessCameraProvider.getInstance(context).await().also {
+            val provider = cameraProvider ?: withTimeoutOrNull(10_000L) {
+                ProcessCameraProvider.getInstance(context).await()
+            }?.also {
                 cameraProvider = it
-            }
-            val report = CameraCapabilityInspector(context).inspect(provider)
+            } ?: error("CameraX provider timed out (try restarting the app)")
+
+            val inspector = CameraCapabilityInspector(context)
+            val report = inspector.inspectFast(provider)
 
             val initialLens = when {
                 report.cameras.containsKey(LensSide.BACK) -> LensSide.BACK
@@ -205,7 +215,6 @@ class CameraController(
             if (camReport.timing.hasGyroscope) {
                 gyroStabilizer.start()
             }
-            glRenderer.start(1080, 1920)
 
             _uiState.update {
                 it.copy(
@@ -214,14 +223,33 @@ class CameraController(
                     activeResolution = initialRes,
                     activeFps = initialFps,
                     stabilizationMode = initialStab,
+                    liveBlurEnabled = false,
                     errorMessage = null
                 )
             }
 
+            // Bind live camera preview IMMEDIATELY (don't wait for vendor Extensions or MediaPipe!)
             rebind()
+
+            // Start GL/MediaPipe lazily so Live Blur toggles fast when user enables it
+            glRenderer.start(1080, 1920)
+
+            // Query vendor Extensions asynchronously with strict timeout in background
+            scope.launch {
+                val enriched = runCatching { inspector.inspectExtensions(provider, report) }.getOrNull()
+                if (enriched != null) {
+                    _uiState.update { it.copy(capabilities = enriched) }
+                }
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "Camera initialization failed", t)
-            _uiState.update { it.copy(errorMessage = "Camera init failed: ${t.message}") }
+            _uiState.update {
+                it.copy(
+                    isReady = false,
+                    statusMessage = "Init error",
+                    errorMessage = "Camera init failed: ${t.message}"
+                )
+            }
         }
     }
 
@@ -434,9 +462,33 @@ class CameraController(
                 )
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Bind failed", t)
-            _uiState.update {
-                it.copy(isReady = false, errorMessage = "Bind failed (${resolution.label}@${fps}): ${t.message}")
+            Log.e(TAG, "Bind failed, retrying safe fallback", t)
+            runCatching {
+                provider.unbindAll()
+                val safePreview = Preview.Builder()
+                    .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
+                    .build().also { it.surfaceProvider = previewView.surfaceProvider }
+                val safeRec = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(androidx.camera.video.Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(androidx.camera.video.Quality.FHD)))
+                    .build()
+                val safeVc = VideoCapture.Builder(safeRec)
+                    .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
+                    .build()
+                boundCamera = provider.bindToLifecycle(owner, selector, safePreview, safeVc)
+                videoCapture = safeVc
+                _uiState.update {
+                    it.copy(
+                        isReady = true,
+                        liveBlurEnabled = false,
+                        activeStabilizationLabel = "Safe Mode",
+                        statusMessage = "Safe fallback active (1080p)",
+                        errorMessage = "HAL rejected advanced options (${t.message?.take(60)}); using safe mode."
+                    )
+                }
+            }.onFailure { fallbackErr ->
+                _uiState.update {
+                    it.copy(isReady = false, errorMessage = "Bind failed: ${fallbackErr.message}")
+                }
             }
         }
     }
@@ -506,14 +558,15 @@ class CameraController(
     }
 
     fun selectStabilizationMode(mode: StabilizationMode) {
-        if (_uiState.value.recordingPhase != RecordingPhase.IDLE) return
+        val state = _uiState.value
+        if (!state.isReady || state.recordingPhase != RecordingPhase.IDLE) return
         _uiState.update { it.copy(stabilizationMode = mode) }
         rebind()
     }
 
     fun toggleLiveBlur() {
         val state = _uiState.value
-        if (state.recordingPhase != RecordingPhase.IDLE) return
+        if (!state.isReady || state.recordingPhase != RecordingPhase.IDLE) return
         val next = !state.liveBlurEnabled
         if (next && state.thermalLevel.severity >= ThermalLevel.SEVERE.severity) {
             _uiState.update { it.copy(errorMessage = "Device too hot for Live Blur — let it cool first.") }

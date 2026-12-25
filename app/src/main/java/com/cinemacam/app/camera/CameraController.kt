@@ -212,10 +212,6 @@ class CameraController(
                 else -> StabilizationMode.OFF
             }
 
-            if (camReport.timing.hasGyroscope) {
-                gyroStabilizer.start()
-            }
-
             _uiState.update {
                 it.copy(
                     capabilities = report,
@@ -228,8 +224,14 @@ class CameraController(
                 )
             }
 
-            // Bind live camera preview IMMEDIATELY (don't wait for vendor Extensions or MediaPipe!)
+            // Bind live camera preview FIRST so nothing can block it
             rebind()
+
+            // Start gyro safely after camera preview is already live
+            if (camReport.timing.hasGyroscope) {
+                runCatching { gyroStabilizer.start() }
+                    .onFailure { Log.w(TAG, "Gyro start failed: ${it.message}") }
+            }
 
             // Start GL/MediaPipe lazily so Live Blur toggles fast when user enables it
             glRenderer.start(1080, 1920)

@@ -131,8 +131,15 @@ class GyroStabilizer(context: Context? = null) : SensorEventListener {
         val g = gyroSensor ?: return
         if (isRunning) return
         reset()
-        sm.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST)
-        isRunning = true
+        val ok = runCatching {
+            sm.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST)
+        }.getOrElse {
+            // Fallback to 200 Hz (5000 us) or SENSOR_DELAY_GAME if OEM blocks fastest rate
+            runCatching { sm.registerListener(this, g, 5000) }.getOrElse {
+                runCatching { sm.registerListener(this, g, SensorManager.SENSOR_DELAY_GAME) }.getOrDefault(false)
+            }
+        }
+        isRunning = ok
     }
 
     fun stop() {
